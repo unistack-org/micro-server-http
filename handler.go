@@ -64,13 +64,15 @@ func (h *Server) HTTPHandlerFunc(handler interface{}) (http.HandlerFunc, error) 
 		return nil, fmt.Errorf("invalid handler specified: %v", handler)
 	}
 
+	// Handler contract (protoc-gen-go-micro v5): a bound method value of
+	// func(ctx, req *In) (*Out, error) — the reply is returned, not passed in.
 	rtype := reflect.TypeOf(handler)
-	if rtype.NumIn() != 3 {
-		return nil, fmt.Errorf("invalid handler, NumIn != 3: %v", rtype.NumIn())
+	if rtype.NumIn() != 2 {
+		return nil, fmt.Errorf("invalid handler, NumIn != 2: %v", rtype.NumIn())
 	}
 
 	argType := rtype.In(1)
-	replyType := rtype.In(2)
+	replyType := rtype.Out(0)
 
 	// First arg need not be a pointer.
 	if !isExportedOrBuiltinType(argType) {
@@ -86,12 +88,12 @@ func (h *Server) HTTPHandlerFunc(handler interface{}) (http.HandlerFunc, error) 
 		return nil, fmt.Errorf("invalid handler, reply type not exported: %v", replyType)
 	}
 
-	if rtype.NumOut() != 1 {
+	if rtype.NumOut() != 2 {
 		return nil, fmt.Errorf("invalid handler, has wrong number of outs: %v", rtype.NumOut())
 	}
 
-	// The return type of the method must be error.
-	if returnType := rtype.Out(0); returnType != typeOfError {
+	// The second return type of the method must be error.
+	if returnType := rtype.Out(1); returnType != typeOfError {
 		return nil, fmt.Errorf("invalid handler, returns %v not error", returnType.String())
 	}
 
@@ -178,6 +180,15 @@ func (h *Server) HTTPHandlerFunc(handler interface{}) (http.HandlerFunc, error) 
 			}
 		}
 
+		// Streaming endpoints are not supported over the HTTP transport.
+		if hldr.mtype.stream {
+			w.WriteHeader(http.StatusNotImplemented)
+			if _, cerr := w.Write([]byte("streaming is not supported over HTTP")); cerr != nil {
+				logger.DefaultLogger.Error(ctx, "write error", cerr)
+			}
+			return
+		}
+
 		// get fields from url values
 		if len(r.URL.RawQuery) > 0 {
 			umd, cerr := rflutil.URLMap(r.URL.RawQuery)
@@ -248,13 +259,19 @@ func (h *Server) HTTPHandlerFunc(handler interface{}) (http.HandlerFunc, error) 
 			header:      md,
 		}
 
-		// define the handler func
+		// define the handler func.
+		// Contract: function.Call returns (reply *Out, error); the reply is
+		// returned by the handler, not passed in.
 		fn := func(fctx context.Context, req server.Request, rsp interface{}) (err error) {
-			returnValues = function.Call([]reflect.Value{hldr.rcvr, hldr.mtype.prepareContext(fctx), argv, reflect.ValueOf(rsp)})
+			returnValues = function.Call([]reflect.Value{hldr.rcvr, hldr.mtype.prepareContext(fctx), argv})
 
-			// The return value for the method is an error.
-			if rerr := returnValues[0].Interface(); rerr != nil {
-				err = rerr.(error)
+			if len(returnValues) == 2 {
+				if rv := returnValues[0]; rv.IsValid() && !rv.IsNil() {
+					replyv = rv
+				}
+				if rerr := returnValues[1].Interface(); rerr != nil {
+					err = rerr.(error)
+				}
 			}
 
 			return err
@@ -519,6 +536,12 @@ func (h *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sp.Finish()
 	}()
 
+	// Streaming endpoints are not supported over the HTTP transport.
+	if hldr.mtype.stream {
+		h.errorHandler(ctx, handler, w, r, fmt.Errorf("streaming is not supported over HTTP"), http.StatusNotImplemented)
+		return
+	}
+
 	// get fields from url values
 	if len(r.URL.RawQuery) > 0 {
 		umd, cerr := rflutil.URLMap(r.URL.RawQuery)
@@ -595,13 +618,19 @@ func (h *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		header:      md,
 	}
 
-	// define the handler func
+	// define the handler func.
+	// Contract: function.Call returns (reply *Out, error); the reply is
+	// returned by the handler, not passed in.
 	fn := func(fctx context.Context, req server.Request, rsp interface{}) (err error) {
-		returnValues = function.Call([]reflect.Value{hldr.rcvr, hldr.mtype.prepareContext(fctx), argv, reflect.ValueOf(rsp)})
+		returnValues = function.Call([]reflect.Value{hldr.rcvr, hldr.mtype.prepareContext(fctx), argv})
 
-		// The return value for the method is an error.
-		if rerr := returnValues[0].Interface(); rerr != nil {
-			err = rerr.(error)
+		if len(returnValues) == 2 {
+			if rv := returnValues[0]; rv.IsValid() && !rv.IsNil() {
+				replyv = rv
+			}
+			if rerr := returnValues[1].Interface(); rerr != nil {
+				err = rerr.(error)
+			}
 		}
 
 		if err != nil && sp != nil {
